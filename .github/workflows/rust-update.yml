@@ -1,13 +1,17 @@
 name: rust-update
 
-# Daily Cargo.lock batch, as mikelward/rust-update's reusable workflow —
+# Twice-weekly Cargo.lock batch, as mikelward/rust-update's reusable workflow —
 # see https://github.com/mikelward/rust-update for what it does and its
 # trust model. This file just supplies the schedule and the permissions the
 # reusable workflow's jobs downscope from; the update and publish logic all
 # lives there.
 on:
   schedule:
-    - cron: '11 6 * * *'   # daily, off the congested top of the hour
+    # Wednesdays and Saturdays at 10:11 UTC. Each repository has its own
+    # hour and minute, never the top of the hour, so the fleet's batches
+    # don't reach the package registries together: started in the same
+    # minute, they got Maven Central's rate limit (HTTP 429) on 2026-12-20.
+    - cron: '11 10 * * 3,6'
   workflow_dispatch:
 
 permissions: {}
