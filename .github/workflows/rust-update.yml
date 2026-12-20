@@ -23,6 +23,7 @@ jobs:
       contents: write
       pull-requests: write
       actions: write
+      issues: write
     # `inherit`, not a `secrets:` block naming RUST_UPDATE_PAT: the publish
     # job reads the credential from this repository's `rust-update`
     # environment, and an environment secret reaches a called workflow no
