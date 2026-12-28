@@ -22,6 +22,16 @@ on:
     # as satisfied, so skipping the lane on a "harmless" edit would let a
     # newer skipped run replace a red verdict on the same head.
     types: [opened, synchronize, reopened, edited]
+  # `pull_request_target` as well: its job definitions load from main, so a
+  # pull request editing this file can't rewrite the ones that post `lanes` as
+  # the lanes App (`init` and `finalize`). Two rules keep that safe: every job
+  # that reads the pull request checks out its merge ref explicitly, and no job
+  # that runs its code names a secret or holds a write token.
+  #
+  # TEMPORARY: `pull_request` and the `lanes` job stay until the
+  # ruleset takes `lanes` from the App. Until then a pull request runs twice.
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
   # mikelward/rust-update's weekly batch opens its PR under a GitHub App
   # identity (a real collaborator), so on: pull_request already starts this
   # workflow normally; the dispatch below is rust-update.yml's own
@@ -62,11 +72,32 @@ env:
 # run (it doesn't promise the order) would cancel the only run on the new head.
 # It queues behind the run in progress instead, and a later push's run
 # replaces it while it waits.
+# Keyed on the pull request, not the ref, which is main for every
+# `pull_request_target` run, and on the event, so a pull request's two runs
+# don't cancel each other.
 concurrency:
-  group: ci-${{ github.event_name == 'push' && format('main-{0}', github.sha) || github.event.pull_request.number || inputs.pr || github.ref }}
+  group: ci-${{ github.event_name == 'push' && format('main-{0}', github.sha) || format('{0}-{1}', github.event_name, github.event.pull_request.number || inputs.pr || github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'push' && github.event.action != 'edited' }}
 
 jobs:
+  # Posts a pending `lanes` status as the lanes App before anything else runs.
+  # Only where the workflow file is main's: `pull_request` runs the pull
+  # request's own copy, and the `lanes` environment admits only main. No
+  # checkout: it reads nothing from the pull request.
+  init:
+    name: init
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: lanes
+    permissions: {}
+    steps:
+      - uses: mikelward/lanes@main
+        with:
+          mode: init
+          app-id: ${{ secrets.LANES_APP_ID }}
+          app-private-key: ${{ secrets.LANES_APP_PRIVATE_KEY }}
+
   # Decides whether the heavy jobs may skip: true only when every changed
   # file in the PR is housekeeping (markdown — see .github/lanes.conf for
   # the rule; the engine is mikelward/lanes). Pushes to main are always
@@ -81,6 +112,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ (github.event.pull_request.number || inputs.pr) && format('refs/pull/{0}/merge', github.event.pull_request.number || inputs.pr) || '' }}
+          # checkout refuses a fork's ref under pull_request_target without
+          # this. Safe: no job here that runs it holds a secret or a write token.
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
       - uses: mikelward/lanes@main
         id: lane
@@ -104,7 +139,10 @@ jobs:
           # inputs.pr, so this job would otherwise test the wrong commit
           # while classify/lanes (which read the PR via the API, not the
           # checkout) correctly reported on the named PR.
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
+          ref: ${{ (github.event.pull_request.number || inputs.pr) && format('refs/pull/{0}/merge', github.event.pull_request.number || inputs.pr) || github.sha }}
+          # checkout refuses a fork's ref under pull_request_target without
+          # this. Safe: no job here that runs it holds a secret or a write token.
+          allow-unsafe-pr-checkout: true
       - run: make test
 
       # A few unit tests change uids, which needs root, and skip without it.
@@ -147,7 +185,10 @@ jobs:
         with:
           persist-credentials: false
           # Same reasoning as the test job above.
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
+          ref: ${{ (github.event.pull_request.number || inputs.pr) && format('refs/pull/{0}/merge', github.event.pull_request.number || inputs.pr) || github.sha }}
+          # checkout refuses a fork's ref under pull_request_target without
+          # this. Safe: no job here that runs it holds a secret or a write token.
+          allow-unsafe-pr-checkout: true
       - run: make -C legacy test
 
       # Same reasoning as the test job's root rerun: loggingtest changes uids
@@ -181,7 +222,10 @@ jobs:
         with:
           persist-credentials: false
           # Same reasoning as the test job above.
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
+          ref: ${{ (github.event.pull_request.number || inputs.pr) && format('refs/pull/{0}/merge', github.event.pull_request.number || inputs.pr) || github.sha }}
+          # checkout refuses a fork's ref under pull_request_target without
+          # this. Safe: no job here that runs it holds a secret or a write token.
+          allow-unsafe-pr-checkout: true
 
       - name: Install FreeBSD and macOS targets
         run: rustup target add x86_64-unknown-freebsd aarch64-apple-darwin
@@ -207,15 +251,14 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.16.0 cargo-zigbuild==0.23.4
-          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
 
       # Apple Silicon only: the macOS code keys on the vendor, not the
       # architecture, so x86_64 would add no coverage.
       - name: Build for macOS
-        run: cargo zigbuild --all-targets --target aarch64-apple-darwin
+        run: PATH="$RUNNER_TEMP/zig/bin:$PATH" cargo zigbuild --all-targets --target aarch64-apple-darwin
 
       - name: Build the C fallback for macOS
-        run: make -C legacy CC="python3 -m ziglang cc -target aarch64-macos" root loggingtest.o pathtest.o argstest.o fdstest.o
+        run: PATH="$RUNNER_TEMP/zig/bin:$PATH" make -C legacy CC="python3 -m ziglang cc -target aarch64-macos" root loggingtest.o pathtest.o argstest.o fdstest.o
 
   # The one check the ruleset should require. Always runs, always reports —
   # green only when the heavy jobs succeeded, or when they were skipped and
@@ -231,6 +274,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ (github.event.pull_request.number || inputs.pr) && format('refs/pull/{0}/merge', github.event.pull_request.number || inputs.pr) || '' }}
+          # checkout refuses a fork's ref under pull_request_target without
+          # this. Safe: no job here that runs it holds a secret or a write token.
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
       - uses: mikelward/lanes@main
         with:
@@ -245,3 +292,34 @@ jobs:
             test=${{ needs.test.result }}
             legacy-test=${{ needs.legacy-test.result }}
             cross=${{ needs.cross.result }}
+
+  # Publishes the verdict as the App's `lanes` status, which is what the
+  # ruleset is to require once the App has posted it. The `lanes` job above is
+  # not skipped on `pull_request_target`: GitHub counts a skipped required
+  # check as passed.
+  finalize:
+    name: Publish the lanes status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [init, classify, test, legacy-test, cross]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'workflow_dispatch' }}
+    environment: lanes
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ (github.event.pull_request.number || inputs.pr) && format('refs/pull/{0}/merge', github.event.pull_request.number || inputs.pr) || '' }}
+          # As above. The checkout is read for .github/lanes.conf, never run.
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+      - uses: mikelward/lanes@main
+        with:
+          mode: gate
+          pr: ${{ github.event.pull_request.number || inputs.pr }}
+          classify-result: ${{ needs.classify.result }}
+          base-sha: ${{ needs.classify.outputs.base_sha }}
+          results: >-
+            test=${{ needs.test.result }}
+            legacy-test=${{ needs.legacy-test.result }}
+            cross=${{ needs.cross.result }}
+          app-id: ${{ secrets.LANES_APP_ID }}
+          app-private-key: ${{ secrets.LANES_APP_PRIVATE_KEY }}
